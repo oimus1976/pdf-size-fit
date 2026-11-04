@@ -246,9 +246,10 @@ def test_iccbased_target_not_met_keeps_output_absent(tmp_path: Path) -> None:
     assert not output.exists()
 
 
+@pytest.mark.parametrize("value_kind", ["direct", "indirect"])
 @pytest.mark.parametrize("first_fit", [True, False])
 def test_icc_dct_explicit_color_transform_zero_refuses_wrong_colors(
-    tmp_path: Path, first_fit: bool
+    tmp_path: Path, first_fit: bool, value_kind: str
 ) -> None:
     """Pillow RGB is not proof of PDF DCT ColorTransform 0 sample meaning."""
     base = tmp_path / "base.pdf"
@@ -266,8 +267,15 @@ def test_icc_dct_explicit_color_transform_zero_refuses_wrong_colors(
     assert b"Adobe" not in jpeg.getvalue()
     obj = ref.get_object()
     obj[NameObject("/Filter")] = NameObject("/DCTDecode")
+    transform = (
+        NumberObject(0)
+        if value_kind == "direct"
+        else writer._add_object(NumberObject(0))
+    )
+    if value_kind == "indirect":
+        assert isinstance(transform, IndirectObject)
     obj[NameObject("/DecodeParms")] = DictionaryObject(
-        {NameObject("/ColorTransform"): NumberObject(0)}
+        {NameObject("/ColorTransform"): transform}
     )
     obj._data = jpeg.getvalue()
     with source.open("wb") as stream:
@@ -278,6 +286,42 @@ def test_icc_dct_explicit_color_transform_zero_refuses_wrong_colors(
     assert result.status is ImageFitStatus.UNSUPPORTED_IMAGE
     assert any("ColorTransform 0" in reason for reason in result.reasons)
     assert not output.exists()
+    assert _sha256(source) == before
+
+
+@pytest.mark.parametrize("parms", ["absent", "transform-one"])
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_icc_dct_without_color_transform_zero_still_fits(
+    tmp_path: Path, first_fit: bool, parms: str
+) -> None:
+    """Positive control: the ColorTransform 0 guard must not refuse normal DCT."""
+    base = tmp_path / "base.pdf"
+    icc = tmp_path / "icc.pdf"
+    source = tmp_path / "dct.pdf"
+    output = tmp_path / "fitted.pdf"
+    generate_image_heavy(base, pages=1, image_size=300)
+    _make_icc_pdf(base, icc)
+    writer = PdfWriter(clone_from=str(icc))
+    img = writer.pages[0].images[0]
+    ref = img.indirect_reference
+    assert ref is not None
+    jpeg = BytesIO()
+    img.image.save(jpeg, "JPEG", quality=100, subsampling=0)
+    obj = ref.get_object()
+    obj[NameObject("/Filter")] = NameObject("/DCTDecode")
+    if parms == "transform-one":
+        obj[NameObject("/DecodeParms")] = DictionaryObject(
+            {NameObject("/ColorTransform"): NumberObject(1)}
+        )
+    obj._data = jpeg.getvalue()
+    with source.open("wb") as stream:
+        writer.write(stream)
+    before = _sha256(source)
+    target = source.stat().st_size * 3 // 4
+    fn = fit_image_heavy_pdf_first_fit if first_fit else fit_image_heavy_pdf
+    result = fn(source, output, target_bytes=target, min_quality=70)
+    assert result.status is ImageFitStatus.FITTED, result.reasons
+    assert output.exists()
     assert _sha256(source) == before
 
 

@@ -190,7 +190,7 @@ def _validated_iccbased_rgb_colorspace(obj: StreamObject, image: Image.Image) ->
     if "/DCTDecode" in filter_names:
         dct_index = filter_names.index("/DCTDecode")
         dct_parms = _resolve_pdf_obj(parm_items[dct_index]) if dct_index < len(parm_items) else None
-        if isinstance(dct_parms, DictionaryObject) and dct_parms.get("/ColorTransform") == 0:
+        if isinstance(dct_parms, DictionaryObject) and _resolve_pdf_obj(dct_parms.get("/ColorTransform")) == 0:
             raise UnsupportedImageError(
                 "ICCBased DCT /ColorTransform 0 is unsupported: decoded RGB samples may differ from PDF rendering"
             )
