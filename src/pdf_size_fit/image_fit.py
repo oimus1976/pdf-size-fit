@@ -214,6 +214,25 @@ def _find_redundant_opaque_smask_images(input_path: Path) -> frozenset[tuple[int
     return frozenset(removable)
 
 
+def _reject_device_rgb_dct_color_transform_zero(obj: StreamObject) -> None:
+    """Refuse DCT samples Pillow may interpret differently from the PDF."""
+    filters = _resolve_pdf_obj(obj.get("/Filter"))
+    filter_items = list(filters) if isinstance(filters, ArrayObject) else [filters]
+    parms = _resolve_pdf_obj(obj.get("/DecodeParms"))
+    parm_items = list(parms) if isinstance(parms, ArrayObject) else [parms]
+    for index, item in enumerate(filter_items):
+        if _resolve_pdf_obj(item) != "/DCTDecode" or index >= len(parm_items):
+            continue
+        dct_parms = _resolve_pdf_obj(parm_items[index])
+        if isinstance(dct_parms, DictionaryObject) and _resolve_pdf_obj(
+            dct_parms.get("/ColorTransform")
+        ) == 0:
+            raise UnsupportedImageError(
+                "DeviceRGB DCT /ColorTransform 0 is unsupported: "
+                "decoded RGB samples may differ from PDF rendering"
+            )
+
+
 def _validate_image_for_replacement(img: Any) -> tuple[IndirectObject, dict[Any, Any]]:
     ref = img.indirect_reference
     if ref is None:
@@ -237,7 +256,10 @@ def _validate_image_for_replacement(img: Any) -> tuple[IndirectObject, dict[Any,
             + ", ".join(sorted(unknown))
         )
 
-    if _simple_colorspace(obj) is None:
+    colorspace = _simple_colorspace(obj)
+    if colorspace == "/DeviceRGB":
+        _reject_device_rgb_dct_color_transform_zero(obj)
+    if colorspace is None:
         raise UnsupportedImageError(f"unsupported image color space: {obj.get('/ColorSpace')!r}")
 
     if obj.get("/BitsPerComponent") != 8:
