@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+import pypdfium2 as pdfium
 from PIL import Image, ImageCms, ImageChops, ImageStat
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
@@ -231,6 +232,68 @@ def test_iccbased_full_resolution_preserves_nonopaque_soft_mask(tmp_path: Path) 
     with pytest.raises(UnsupportedImageError, match="non-redundant or unproven /SMask"):
         _build_candidate(source, tmp_path / "no-scaled.pdf", quality=85, scale=0.80)
     assert not (tmp_path / "no-scaled.pdf").exists()
+
+
+def test_iccbased_soft_mask_preserves_alpha_compositing(tmp_path: Path) -> None:
+    """Check both the raw indirect mask and the composited PDFium output."""
+    base = tmp_path / "base.pdf"
+    source = tmp_path / "icc.pdf"
+    output = tmp_path / "fitted.pdf"
+    no_mask = tmp_path / "negative-control.pdf"
+    image = Image.new("RGBA", (256, 128), (232, 45, 32, 255))
+    for i, alpha in enumerate((0, 64, 160, 255)):
+        image.paste((232, 45, 32, alpha), (64 * i, 0, 64 * (i + 1), 128))
+    c = canvas.Canvas(str(base), pagesize=(256, 128))
+    c.setFillColorRGB(24 / 255, 105 / 255, 201 / 255)
+    c.rect(0, 0, 256, 128, stroke=0, fill=1)
+    c.drawImage(ImageReader(image), 0, 0, 256, 128, mask="auto")
+    c.save()
+    _make_icc_pdf(base, source)
+
+    assert _build_candidate(source, output, quality=85, scale=1.0) == 1
+    _, source_obj, _ = _icc_obj(PdfReader(str(source)))
+    _, fitted_obj, _ = _icc_obj(PdfReader(str(output)))
+    source_mask = source_obj.raw_get("/SMask")
+    fitted_mask = fitted_obj.raw_get("/SMask")
+    assert isinstance(source_mask, IndirectObject)
+    assert isinstance(fitted_mask, IndirectObject)
+    assert fitted_mask.get_object().get_data() == source_mask.get_object().get_data()
+
+    def sample(path: Path) -> list[tuple[int, int, int]]:
+        pdf = pdfium.PdfDocument(str(path))
+        try:
+            page = pdf[0]
+            try:
+                bitmap = page.render(scale=1)
+                try:
+                    pixels = bitmap.to_pil().convert("RGB")
+                    return [pixels.getpixel((x, 64)) for x in (32, 96, 160, 224)]
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            pdf.close()
+
+    def color_delta(a, b) -> int:
+        return max(abs(x - y) for x, y in zip(a, b, strict=True))
+
+    expected = sample(source)
+    assert color_delta(expected[0], (24, 105, 201)) <= 3
+    assert all(expected[i][0] < expected[i + 1][0] for i in range(3))
+    assert all(color_delta(a, b) <= 5 for a, b in zip(expected, sample(output), strict=True))
+
+    # A JPEG may still decode correctly with a missing mask; the render check
+    # must catch the lost transparency rather than just inspect image bytes.
+    writer = PdfWriter(clone_from=str(output))
+    ref = writer.pages[0].images[0].indirect_reference
+    assert ref is not None
+    del ref.get_object()[NameObject("/SMask")]
+    with no_mask.open("wb") as fp:
+        writer.write(fp)
+    broken = sample(no_mask)
+    assert color_delta(expected[0], broken[0]) >= 40
+    assert color_delta(expected[-1], broken[-1]) <= 5
 
 
 def test_iccbased_target_not_met_keeps_output_absent(tmp_path: Path) -> None:
