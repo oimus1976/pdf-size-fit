@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 from enum import Enum
 from math import ceil
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -516,20 +517,46 @@ def _max_unique_candidate_builds(min_quality: int, min_scale: float) -> int:
     return max(max_full_res, downsampled_total)
 
 
-def _publish_candidate_exclusively(candidate: Path, output_path: Path) -> None:
-    """Never replace a file created by another process during candidate search."""
-    created = False
-    try:
-        with candidate.open("rb") as source:
-            # "xb" atomically refuses an existing pathname.
-            with output_path.open("xb") as destination:
-                created = True
-                shutil.copyfileobj(source, destination)
-    except BaseException:
-        # Close the destination handle before unlinking (required on Windows).
-        if created:
-            output_path.unlink(missing_ok=True)
-        raise
+class _ExclusiveOutput:
+    """Publish one new file and, on failure, remove only that same file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._file_id: tuple[int, int] | None = None
+        # Size and mtime also reject a new file that reuses a freed file ID.
+        self._content_id: tuple[int, int] | None = None
+
+    def publish(self, candidate: Path) -> None:
+        """Never replace a file created by another process during the search."""
+        try:
+            with candidate.open("rb") as source:
+                # "xb" atomically refuses an existing pathname.
+                with self.path.open("xb") as destination:
+                    created = os.fstat(destination.fileno())
+                    self._file_id = (created.st_dev, created.st_ino)
+                    shutil.copyfileobj(source, destination)
+            # Windows finalizes the modification time when the handle closes.
+            current = self.path.stat()
+            if (current.st_dev, current.st_ino) != self._file_id:
+                raise RuntimeError("output was replaced by another process")
+            self._content_id = (current.st_size, current.st_mtime_ns)
+        except BaseException:
+            self.discard()
+            raise
+
+    def discard(self) -> None:
+        """Remove the published file unless another process has replaced it."""
+        if self._file_id is None:
+            return
+        try:
+            current = self.path.stat()
+        except FileNotFoundError:
+            return
+        if (current.st_dev, current.st_ino) != self._file_id:
+            return
+        if self._content_id not in (None, (current.st_size, current.st_mtime_ns)):
+            return
+        self.path.unlink(missing_ok=True)
 
 
 def fit_image_heavy_pdf(
@@ -548,6 +575,7 @@ def fit_image_heavy_pdf(
         raise ValueError("output_path must differ from input_path")
     if destination.exists():
         raise FileExistsError(f"output path already exists: {destination}")
+    output = _ExclusiveOutput(destination)
     with frozen_source(original) as source:
         result = _fit_image_heavy_pdf_from_snapshot(
             source.path, destination,
@@ -556,12 +584,12 @@ def fit_image_heavy_pdf(
             min_scale=min_scale,
             progress_callback=progress_callback,
             _check_original=source.require_current,
+            _output=output,
         )
         try:
             source.require_current()
         except BaseException:
-            if result.status is ImageFitStatus.FITTED:
-                destination.unlink(missing_ok=True)
+            output.discard()
             raise
         return replace(result, input_path=str(original))
 
@@ -575,6 +603,7 @@ def _fit_image_heavy_pdf_from_snapshot(
     min_scale: float = 1.0,
     progress_callback: ProgressCallback | None = None,
     _check_original: Callable[[], None],
+    _output: _ExclusiveOutput,
 ) -> ImageFitResult:
     if target_bytes <= 0:
         raise ValueError("target_bytes must be greater than zero")
@@ -648,7 +677,6 @@ def _fit_image_heavy_pdf_from_snapshot(
 
     total_budget = _max_unique_candidate_builds(min_quality, min_scale)
 
-    published = False
     try:
         with tempfile.TemporaryDirectory(prefix="pdf-size-fit-") as temp_dir_name:
             temp_dir = Path(temp_dir_name)
@@ -762,11 +790,9 @@ def _fit_image_heavy_pdf_from_snapshot(
                 )
 
             _check_original()
-            _publish_candidate_exclusively(best_candidate, output_path)
-            published = True
+            _output.publish(best_candidate)
     except BaseException:
-        if published:
-            output_path.unlink(missing_ok=True)
+        _output.discard()
         raise
 
     try:
@@ -776,8 +802,7 @@ def _fit_image_heavy_pdf_from_snapshot(
         if final_size > target_bytes:
             raise RuntimeError("selected output unexpectedly exceeds target after final copy")
     except BaseException:
-        if published:
-            output_path.unlink(missing_ok=True)
+        _output.discard()
         raise
 
     if best_scale < 1.0:

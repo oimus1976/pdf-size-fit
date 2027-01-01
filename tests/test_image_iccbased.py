@@ -501,6 +501,45 @@ def test_image_fits_remove_output_when_interrupted_after_publication(
     assert _sha256(source) == before
 
 
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SourceChangedError])
+@pytest.mark.parametrize("failed_check", [1, 2])
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_image_fits_keep_file_that_replaced_published_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_fit: bool,
+    failed_check: int,
+    error: type[BaseException],
+) -> None:
+    """Cleanup removes only our own file, not another writer's replacement."""
+    base = tmp_path / "base.pdf"
+    source = tmp_path / "icc.pdf"
+    output = tmp_path / "output.pdf"
+    other = tmp_path / "other.pdf"
+    sentinel = b"must remain untouched"
+    generate_image_heavy(base, pages=1, image_size=300)
+    _make_icc_pdf(base, source)
+    other.write_bytes(sentinel)
+    real_check = FrozenSource.require_current
+    checks_after_publication = 0
+
+    def replace_then_fail(self: FrozenSource) -> None:
+        nonlocal checks_after_publication
+        if output.exists():
+            checks_after_publication += 1
+            if checks_after_publication == failed_check:
+                other.replace(output)
+                raise error
+        real_check(self)
+
+    monkeypatch.setattr(FrozenSource, "require_current", replace_then_fail)
+    fn = fit_image_heavy_pdf_first_fit if first_fit else fit_image_heavy_pdf
+    with pytest.raises(error):
+        fn(source, output, target_bytes=120_000, min_quality=70)
+    assert checks_after_publication == failed_check
+    assert output.read_bytes() == sentinel
+
+
 def test_iccbased_mask_reference_remains_indirect(tmp_path: Path) -> None:
     base = tmp_path / "base.pdf"
     source = tmp_path / "icc.pdf"

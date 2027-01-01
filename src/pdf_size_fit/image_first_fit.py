@@ -19,7 +19,7 @@ from .image_fit import (
     _has_pdfa_marker,
     _has_signature_structure,
     _verify_candidate,
-    _publish_candidate_exclusively,
+    _ExclusiveOutput,
 )
 from .source_version import frozen_source
 from .progress import (
@@ -75,6 +75,7 @@ def fit_image_heavy_pdf_first_fit(
         raise ValueError("output_path must differ from input_path")
     if destination.exists():
         raise FileExistsError(f"output path already exists: {destination}")
+    output = _ExclusiveOutput(destination)
     with frozen_source(original) as source:
         result = _fit_image_heavy_pdf_first_fit_from_snapshot(
             source.path, destination,
@@ -83,12 +84,12 @@ def fit_image_heavy_pdf_first_fit(
             min_scale=min_scale,
             progress_callback=progress_callback,
             _check_original=source.require_current,
+            _output=output,
         )
         try:
             source.require_current()
         except BaseException:
-            if result.status is ImageFitStatus.FITTED:
-                destination.unlink(missing_ok=True)
+            output.discard()
             raise
         return replace(result, input_path=str(original))
 
@@ -102,6 +103,7 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
     min_scale: float = 1.0,
     progress_callback: ProgressCallback | None = None,
     _check_original: Callable[[], None],
+    _output: _ExclusiveOutput,
 ) -> ImageFitResult:
     """Fit an image-heavy PDF using a bounded stop-on-first-success policy.
 
@@ -201,7 +203,6 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
 
     total_probes = len(_quality_probes(min_quality)) + len(_scale_probes(min_scale))
 
-    published = False
     try:
         with tempfile.TemporaryDirectory(prefix="pdf-size-fit-first-") as temp_dir_name:
             temp_dir = Path(temp_dir_name)
@@ -310,11 +311,9 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
                 )
 
             _check_original()
-            _publish_candidate_exclusively(selected_candidate, output_path)
-            published = True
+            _output.publish(selected_candidate)
     except BaseException:
-        if published:
-            output_path.unlink(missing_ok=True)
+        _output.discard()
         raise
 
     try:
@@ -324,8 +323,7 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
         if final_size > target_bytes:
             raise RuntimeError("selected output unexpectedly exceeds target after final copy")
     except BaseException:
-        if published:
-            output_path.unlink(missing_ok=True)
+        _output.discard()
         raise
 
     if selected_scale < 1.0:
