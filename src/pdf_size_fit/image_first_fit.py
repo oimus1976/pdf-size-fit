@@ -21,7 +21,7 @@ from .image_fit import (
     _verify_candidate,
     _publish_candidate_exclusively,
 )
-from .source_version import SourceChangedError, frozen_source
+from .source_version import frozen_source
 from .progress import (
     ProgressCallback,
     ProgressEvent,
@@ -86,7 +86,7 @@ def fit_image_heavy_pdf_first_fit(
         )
         try:
             source.require_current()
-        except SourceChangedError:
+        except BaseException:
             if result.status is ImageFitStatus.FITTED:
                 destination.unlink(missing_ok=True)
             raise
@@ -312,7 +312,7 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
             _check_original()
             _publish_candidate_exclusively(selected_candidate, output_path)
             published = True
-    except Exception:
+    except BaseException:
         if published:
             output_path.unlink(missing_ok=True)
         raise
@@ -323,7 +323,7 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
         _check_original()
         if final_size > target_bytes:
             raise RuntimeError("selected output unexpectedly exceeds target after final copy")
-    except Exception:
+    except BaseException:
         if published:
             output_path.unlink(missing_ok=True)
         raise
