@@ -180,20 +180,8 @@ def _validated_iccbased_rgb_colorspace(obj: StreamObject, image: Image.Image) ->
         if normalized != [0.0, 1.0] * 3:
             raise UnsupportedImageError("non-default ICCBased /Range is unsupported")
 
-    # pypdf/Pillow can ignore the PDF-level DCT ColorTransform override.
     # An RGB Pillow mode alone does not prove the encoded sample meaning.
-    # Until a PDF-aware decoder is available, reject explicit transform 0.
-    filters = _resolve_pdf_obj(obj.get("/Filter"))
-    filter_names = list(filters) if isinstance(filters, ArrayObject) else [filters]
-    parms = _resolve_pdf_obj(obj.get("/DecodeParms"))
-    parm_items = list(parms) if isinstance(parms, ArrayObject) else [parms]
-    if "/DCTDecode" in filter_names:
-        dct_index = filter_names.index("/DCTDecode")
-        dct_parms = _resolve_pdf_obj(parm_items[dct_index]) if dct_index < len(parm_items) else None
-        if isinstance(dct_parms, DictionaryObject) and _resolve_pdf_obj(dct_parms.get("/ColorTransform")) == 0:
-            raise UnsupportedImageError(
-                "ICCBased DCT /ColorTransform 0 is unsupported: decoded RGB samples may differ from PDF rendering"
-            )
+    _reject_dct_color_transform_zero(obj, "ICCBased")
 
     if image.mode not in ("RGB", "RGBA") or (
         image.mode == "RGBA" and "/SMask" not in obj
@@ -301,7 +289,7 @@ def _find_redundant_opaque_smask_images(input_path: Path) -> frozenset[tuple[int
     return frozenset(removable)
 
 
-def _reject_device_rgb_dct_color_transform_zero(obj: StreamObject) -> None:
+def _reject_dct_color_transform_zero(obj: StreamObject, colorspace_name: str) -> None:
     """Refuse DCT samples Pillow may interpret differently from the PDF."""
     filters = _resolve_pdf_obj(obj.get("/Filter"))
     filter_items = list(filters) if isinstance(filters, ArrayObject) else [filters]
@@ -315,7 +303,7 @@ def _reject_device_rgb_dct_color_transform_zero(obj: StreamObject) -> None:
             dct_parms.get("/ColorTransform")
         ) == 0:
             raise UnsupportedImageError(
-                "DeviceRGB DCT /ColorTransform 0 is unsupported: "
+                f"{colorspace_name} DCT /ColorTransform 0 is unsupported: "
                 "decoded RGB samples may differ from PDF rendering"
             )
 
@@ -345,7 +333,7 @@ def _validate_image_for_replacement(img: Any) -> tuple[IndirectObject, dict[Any,
 
     colorspace = _simple_colorspace(obj)
     if colorspace == "/DeviceRGB":
-        _reject_device_rgb_dct_color_transform_zero(obj)
+        _reject_dct_color_transform_zero(obj, "DeviceRGB")
 
     if obj.get("/BitsPerComponent") != 8:
         raise UnsupportedImageError(

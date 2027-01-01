@@ -352,6 +352,23 @@ def test_icc_dct_explicit_color_transform_zero_refuses_wrong_colors(
     assert _sha256(source) == before
 
 
+def _render_mean_error(left: Path, right: Path) -> float:
+    """Mean absolute RGB difference of the first page as rendered by PDFium."""
+    rendered = []
+    for path in (left, right):
+        pdf = pdfium.PdfDocument(str(path))
+        try:
+            page = pdf[0]
+            bitmap = page.render(scale=1)
+            rendered.append(bitmap.to_pil().convert("RGB").copy())
+            bitmap.close()
+            page.close()
+        finally:
+            pdf.close()
+    diff = ImageStat.Stat(ImageChops.difference(*rendered))
+    return sum(diff.mean) / 3
+
+
 @pytest.mark.parametrize("parms", ["absent", "transform-one"])
 @pytest.mark.parametrize("first_fit", [True, False])
 def test_icc_dct_without_color_transform_zero_still_fits(
@@ -362,7 +379,7 @@ def test_icc_dct_without_color_transform_zero_still_fits(
     icc = tmp_path / "icc.pdf"
     source = tmp_path / "dct.pdf"
     output = tmp_path / "fitted.pdf"
-    generate_image_heavy(base, pages=1, image_size=300)
+    _gradient_shared_pdf(base)
     _make_icc_pdf(base, icc)
     writer = PdfWriter(clone_from=str(icc))
     img = writer.pages[0].images[0]
@@ -386,6 +403,9 @@ def test_icc_dct_without_color_transform_zero_still_fits(
     assert result.status is ImageFitStatus.FITTED, result.reasons
     assert output.exists()
     assert _sha256(source) == before
+    # Smooth-gradient JPEG loss stays near 1/255; a wrong DCT color transform
+    # shifts the whole page by tens of levels.
+    assert _render_mean_error(source, output) < 5
 
 
 @pytest.mark.parametrize("first_fit", [True, False])
