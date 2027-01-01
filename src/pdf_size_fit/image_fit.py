@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Callable
+from uuid import uuid4
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -182,7 +183,7 @@ def _validated_iccbased_rgb_colorspace(obj: StreamObject, image: Image.Image) ->
             raise UnsupportedImageError("non-default ICCBased /Range is unsupported")
 
     # An RGB Pillow mode alone does not prove the encoded sample meaning.
-    _reject_dct_color_transform_zero(obj, "ICCBased")
+    _reject_unsafe_dct_color_transform(obj, "ICCBased")
 
     if image.mode not in ("RGB", "RGBA") or (
         image.mode == "RGBA" and "/SMask" not in obj
@@ -290,7 +291,7 @@ def _find_redundant_opaque_smask_images(input_path: Path) -> frozenset[tuple[int
     return frozenset(removable)
 
 
-def _reject_dct_color_transform_zero(obj: StreamObject, colorspace_name: str) -> None:
+def _reject_unsafe_dct_color_transform(obj: StreamObject, colorspace_name: str) -> None:
     """Refuse DCT samples Pillow may interpret differently from the PDF."""
     filters = _resolve_pdf_obj(obj.get("/Filter"))
     filter_items = list(filters) if isinstance(filters, ArrayObject) else [filters]
@@ -300,11 +301,14 @@ def _reject_dct_color_transform_zero(obj: StreamObject, colorspace_name: str) ->
         if _resolve_pdf_obj(item) != "/DCTDecode" or index >= len(parm_items):
             continue
         dct_parms = _resolve_pdf_obj(parm_items[index])
-        if isinstance(dct_parms, DictionaryObject) and _resolve_pdf_obj(
-            dct_parms.get("/ColorTransform")
-        ) == 0:
+        if not isinstance(dct_parms, DictionaryObject) or "/ColorTransform" not in dct_parms:
+            continue
+        transform = _resolve_pdf_obj(dct_parms.get("/ColorTransform"))
+        if transform != 1:
+            # Viewers may treat invalid values as 0 while Pillow ignores them.
+            value = "0" if transform == 0 else "other than 1"
             raise UnsupportedImageError(
-                f"{colorspace_name} DCT /ColorTransform 0 is unsupported: "
+                f"{colorspace_name} DCT /ColorTransform {value} is unsupported: "
                 "decoded RGB samples may differ from PDF rendering"
             )
 
@@ -334,7 +338,7 @@ def _validate_image_for_replacement(img: Any) -> tuple[IndirectObject, dict[Any,
 
     colorspace = _simple_colorspace(obj)
     if colorspace == "/DeviceRGB":
-        _reject_dct_color_transform_zero(obj, "DeviceRGB")
+        _reject_unsafe_dct_color_transform(obj, "DeviceRGB")
 
     if obj.get("/BitsPerComponent") != 8:
         raise UnsupportedImageError(
@@ -517,46 +521,51 @@ def _max_unique_candidate_builds(min_quality: int, min_scale: float) -> int:
     return max(max_full_res, downsampled_total)
 
 
-class _ExclusiveOutput:
-    """Publish one new file and, on failure, remove only that same file."""
+def _rename_without_replacing(temporary: Path, output_path: Path) -> None:
+    """Give a complete file its final name in one step that never overwrites."""
+    try:
+        if os.name == "nt":
+            # Windows refuses to rename onto an existing name.
+            os.rename(temporary, output_path)
+        else:
+            # POSIX rename() overwrites; link() refuses an existing name.
+            os.link(temporary, output_path)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        raise OSError(
+            exc.errno,
+            "the output could not be created without risking an overwrite",
+            str(output_path),
+        ) from exc
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._file_id: tuple[int, int] | None = None
-        # Size and mtime also reject a new file that reuses a freed file ID.
-        self._content_id: tuple[int, int] | None = None
 
-    def publish(self, candidate: Path) -> None:
-        """Never replace a file created by another process during the search."""
-        try:
-            with candidate.open("rb") as source:
-                # "xb" atomically refuses an existing pathname.
-                with self.path.open("xb") as destination:
-                    created = os.fstat(destination.fileno())
-                    self._file_id = (created.st_dev, created.st_ino)
-                    shutil.copyfileobj(source, destination)
-            # Windows finalizes the modification time when the handle closes.
-            current = self.path.stat()
-            if (current.st_dev, current.st_ino) != self._file_id:
-                raise RuntimeError("output was replaced by another process")
-            self._content_id = (current.st_size, current.st_mtime_ns)
-        except BaseException:
-            self.discard()
-            raise
+def _publish_verified_output(
+    input_path: Path,
+    candidate: Path,
+    output_path: Path,
+    *,
+    target_bytes: int,
+    check_original: Callable[[], None],
+) -> int:
+    """Finish every check on a temporary file, then name it as the output.
 
-    def discard(self) -> None:
-        """Remove the published file unless another process has replaced it."""
-        if self._file_id is None:
-            return
-        try:
-            current = self.path.stat()
-        except FileNotFoundError:
-            return
-        if (current.st_dev, current.st_ino) != self._file_id:
-            return
-        if self._content_id not in (None, (current.st_size, current.st_mtime_ns)):
-            return
-        self.path.unlink(missing_ok=True)
+    Once the output has its name it is never removed here: another process may
+    have replaced it. Only the uniquely named temporary file is cleaned up.
+    """
+    temporary = output_path.with_name(f".pdf-size-fit-{uuid4().hex}.tmp")
+    try:
+        with candidate.open("rb") as source, temporary.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+        _verify_candidate(input_path, temporary)
+        final_size = temporary.stat().st_size
+        if final_size > target_bytes:
+            raise RuntimeError("selected output unexpectedly exceeds target after final copy")
+        check_original()
+        _rename_without_replacing(temporary, output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return final_size
 
 
 def fit_image_heavy_pdf(
@@ -575,7 +584,6 @@ def fit_image_heavy_pdf(
         raise ValueError("output_path must differ from input_path")
     if destination.exists():
         raise FileExistsError(f"output path already exists: {destination}")
-    output = _ExclusiveOutput(destination)
     with frozen_source(original) as source:
         result = _fit_image_heavy_pdf_from_snapshot(
             source.path, destination,
@@ -584,13 +592,9 @@ def fit_image_heavy_pdf(
             min_scale=min_scale,
             progress_callback=progress_callback,
             _check_original=source.require_current,
-            _output=output,
         )
-        try:
+        if result.status is not ImageFitStatus.FITTED:
             source.require_current()
-        except BaseException:
-            output.discard()
-            raise
         return replace(result, input_path=str(original))
 
 
@@ -603,7 +607,6 @@ def _fit_image_heavy_pdf_from_snapshot(
     min_scale: float = 1.0,
     progress_callback: ProgressCallback | None = None,
     _check_original: Callable[[], None],
-    _output: _ExclusiveOutput,
 ) -> ImageFitResult:
     if target_bytes <= 0:
         raise ValueError("target_bytes must be greater than zero")
@@ -677,133 +680,124 @@ def _fit_image_heavy_pdf_from_snapshot(
 
     total_budget = _max_unique_candidate_builds(min_quality, min_scale)
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="pdf-size-fit-") as temp_dir_name:
-            temp_dir = Path(temp_dir_name)
-            cache: dict[tuple[int, int], tuple[Path, int, int]] = {}
+    with tempfile.TemporaryDirectory(prefix="pdf-size-fit-") as temp_dir_name:
+        temp_dir = Path(temp_dir_name)
+        cache: dict[tuple[int, int], tuple[Path, int, int]] = {}
 
-            def measure(scale_percent: int, quality: int) -> tuple[Path, int, int]:
-                cache_key = (scale_percent, quality)
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    return cached
+        def measure(scale_percent: int, quality: int) -> tuple[Path, int, int]:
+            cache_key = (scale_percent, quality)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
 
-                scale = scale_percent / 100.0
-                candidate = temp_dir / f"candidate-s{scale_percent:03d}-q{quality}.pdf"
-                replaced = _build_candidate(
-                    input_path,
-                    candidate,
-                    quality=quality,
-                    scale=scale,
-                    removable_opaque_smask_refs=removable_opaque_smask_refs,
-                )
-                _verify_candidate(input_path, candidate)
-                size = candidate.stat().st_size
-                attempts.append(ImageFitAttempt(quality=quality, size_bytes=size, scale=scale))
-                result = (candidate, size, replaced)
-                cache[cache_key] = result
-                report_progress(
-                    progress_callback,
-                    ProgressEvent(
-                        phase=ProgressPhase.HIGH_QUALITY_SEARCH,
-                        completed=len(attempts),
-                        total=total_budget,
-                    ),
-                )
-                return result
+            scale = scale_percent / 100.0
+            candidate = temp_dir / f"candidate-s{scale_percent:03d}-q{quality}.pdf"
+            replaced = _build_candidate(
+                input_path,
+                candidate,
+                quality=quality,
+                scale=scale,
+                removable_opaque_smask_refs=removable_opaque_smask_refs,
+            )
+            _verify_candidate(input_path, candidate)
+            size = candidate.stat().st_size
+            attempts.append(ImageFitAttempt(quality=quality, size_bytes=size, scale=scale))
+            result = (candidate, size, replaced)
+            cache[cache_key] = result
+            report_progress(
+                progress_callback,
+                ProgressEvent(
+                    phase=ProgressPhase.HIGH_QUALITY_SEARCH,
+                    completed=len(attempts),
+                    total=total_budget,
+                ),
+            )
+            return result
 
-            def search_quality(scale_percent: int) -> tuple[Path, int, int, int] | None:
-                previous_over_quality: int | None = None
-                for quality in _quality_probes(min_quality):
-                    candidate, size, replaced = measure(scale_percent, quality)
-                    if size <= target_bytes:
-                        best = (candidate, quality, size, replaced)
-                        if quality == 100 or previous_over_quality is None:
-                            return best
-
-                        for refine_quality in range(previous_over_quality - 1, quality, -1):
-                            refined, refined_size, refined_replaced = measure(scale_percent, refine_quality)
-                            if refined_size <= target_bytes:
-                                return refined, refine_quality, refined_size, refined_replaced
+        def search_quality(scale_percent: int) -> tuple[Path, int, int, int] | None:
+            previous_over_quality: int | None = None
+            for quality in _quality_probes(min_quality):
+                candidate, size, replaced = measure(scale_percent, quality)
+                if size <= target_bytes:
+                    best = (candidate, quality, size, replaced)
+                    if quality == 100 or previous_over_quality is None:
                         return best
-                    previous_over_quality = quality
-                return None
 
-            try:
-                full_resolution = search_quality(100)
-            except UnsupportedImageError as exc:
-                return ImageFitResult(
-                    status=ImageFitStatus.UNSUPPORTED_IMAGE,
-                    input_path=str(input_path), output_path=None,
-                    input_size_bytes=input_size, output_size_bytes=None,
-                    target_bytes=target_bytes, selected_quality=None,
-                    images_replaced=0, attempts=tuple(attempts),
-                    reasons=(str(exc), "input was left unchanged and no output was written"),
-                )
+                    for refine_quality in range(previous_over_quality - 1, quality, -1):
+                        refined, refined_size, refined_replaced = measure(scale_percent, refine_quality)
+                        if refined_size <= target_bytes:
+                            return refined, refine_quality, refined_size, refined_replaced
+                    return best
+                previous_over_quality = quality
+            return None
 
-            if full_resolution is not None:
-                best_candidate, best_quality, best_size, best_replaced = full_resolution
-                best_scale = 1.0
-            elif min_scale < 1.0:
-                min_percent = max(1, ceil(min_scale * 100))
-                if min_percent <= 99:
-                    try:
-                        removable_opaque_smask_refs = _find_redundant_opaque_smask_images(input_path)
-                        selected_percent: int | None = None
-                        for scale_percent in range(99, min_percent - 1, -1):
-                            _, scale_size, _ = measure(scale_percent, min_quality)
-                            if scale_size <= target_bytes:
-                                selected_percent = scale_percent
-                                break
-                    except UnsupportedImageError as exc:
-                        return ImageFitResult(
-                            status=ImageFitStatus.UNSUPPORTED_IMAGE,
-                            input_path=str(input_path), output_path=None,
-                            input_size_bytes=input_size, output_size_bytes=None,
-                            target_bytes=target_bytes, selected_quality=None,
-                            images_replaced=0, attempts=tuple(attempts),
-                            reasons=(
-                                str(exc),
-                                "full-resolution JPEG quality search did not meet the target and the downsampling fallback is unsafe for this image structure",
-                                "input was left unchanged and no output was written",
-                            ),
-                        )
+        try:
+            full_resolution = search_quality(100)
+        except UnsupportedImageError as exc:
+            return ImageFitResult(
+                status=ImageFitStatus.UNSUPPORTED_IMAGE,
+                input_path=str(input_path), output_path=None,
+                input_size_bytes=input_size, output_size_bytes=None,
+                target_bytes=target_bytes, selected_quality=None,
+                images_replaced=0, attempts=tuple(attempts),
+                reasons=(str(exc), "input was left unchanged and no output was written"),
+            )
 
-                    if selected_percent is not None:
-                        downsampled = search_quality(selected_percent)
-                        if downsampled is None:
-                            raise RuntimeError("minimum-quality scale probe fit but quality search found no fitting candidate")
-                        best_candidate, best_quality, best_size, best_replaced = downsampled
-                        best_scale = selected_percent / 100.0
+        if full_resolution is not None:
+            best_candidate, best_quality, best_size, best_replaced = full_resolution
+            best_scale = 1.0
+        elif min_scale < 1.0:
+            min_percent = max(1, ceil(min_scale * 100))
+            if min_percent <= 99:
+                try:
+                    removable_opaque_smask_refs = _find_redundant_opaque_smask_images(input_path)
+                    selected_percent: int | None = None
+                    for scale_percent in range(99, min_percent - 1, -1):
+                        _, scale_size, _ = measure(scale_percent, min_quality)
+                        if scale_size <= target_bytes:
+                            selected_percent = scale_percent
+                            break
+                except UnsupportedImageError as exc:
+                    return ImageFitResult(
+                        status=ImageFitStatus.UNSUPPORTED_IMAGE,
+                        input_path=str(input_path), output_path=None,
+                        input_size_bytes=input_size, output_size_bytes=None,
+                        target_bytes=target_bytes, selected_quality=None,
+                        images_replaced=0, attempts=tuple(attempts),
+                        reasons=(
+                            str(exc),
+                            "full-resolution JPEG quality search did not meet the target and the downsampling fallback is unsafe for this image structure",
+                            "input was left unchanged and no output was written",
+                        ),
+                    )
 
-            if best_candidate is None or best_quality is None or best_size is None or best_scale is None:
-                return ImageFitResult(
-                    status=ImageFitStatus.TARGET_NOT_MET,
-                    input_path=str(input_path), output_path=None,
-                    input_size_bytes=input_size, output_size_bytes=None,
-                    target_bytes=target_bytes, selected_quality=None,
-                    images_replaced=0, attempts=tuple(attempts),
-                    reasons=(
-                        f"target was not met at or above JPEG quality {min_quality} and image scale {min_scale:.0%}",
-                        "no output was written; another compression route or user-visible fallback is required",
-                    ),
-                )
+                if selected_percent is not None:
+                    downsampled = search_quality(selected_percent)
+                    if downsampled is None:
+                        raise RuntimeError("minimum-quality scale probe fit but quality search found no fitting candidate")
+                    best_candidate, best_quality, best_size, best_replaced = downsampled
+                    best_scale = selected_percent / 100.0
 
-            _check_original()
-            _output.publish(best_candidate)
-    except BaseException:
-        _output.discard()
-        raise
+        if best_candidate is None or best_quality is None or best_size is None or best_scale is None:
+            return ImageFitResult(
+                status=ImageFitStatus.TARGET_NOT_MET,
+                input_path=str(input_path), output_path=None,
+                input_size_bytes=input_size, output_size_bytes=None,
+                target_bytes=target_bytes, selected_quality=None,
+                images_replaced=0, attempts=tuple(attempts),
+                reasons=(
+                    f"target was not met at or above JPEG quality {min_quality} and image scale {min_scale:.0%}",
+                    "no output was written; another compression route or user-visible fallback is required",
+                ),
+            )
 
-    try:
-        _verify_candidate(input_path, output_path)
-        final_size = output_path.stat().st_size
-        _check_original()
-        if final_size > target_bytes:
-            raise RuntimeError("selected output unexpectedly exceeds target after final copy")
-    except BaseException:
-        _output.discard()
-        raise
+        final_size = _publish_verified_output(
+            input_path,
+            best_candidate,
+            output_path,
+            target_bytes=target_bytes,
+            check_original=_check_original,
+        )
 
     if best_scale < 1.0:
         fit_reason = (

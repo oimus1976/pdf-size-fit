@@ -19,7 +19,7 @@ from .image_fit import (
     _has_pdfa_marker,
     _has_signature_structure,
     _verify_candidate,
-    _ExclusiveOutput,
+    _publish_verified_output,
 )
 from .source_version import frozen_source
 from .progress import (
@@ -75,7 +75,6 @@ def fit_image_heavy_pdf_first_fit(
         raise ValueError("output_path must differ from input_path")
     if destination.exists():
         raise FileExistsError(f"output path already exists: {destination}")
-    output = _ExclusiveOutput(destination)
     with frozen_source(original) as source:
         result = _fit_image_heavy_pdf_first_fit_from_snapshot(
             source.path, destination,
@@ -84,13 +83,9 @@ def fit_image_heavy_pdf_first_fit(
             min_scale=min_scale,
             progress_callback=progress_callback,
             _check_original=source.require_current,
-            _output=output,
         )
-        try:
+        if result.status is not ImageFitStatus.FITTED:
             source.require_current()
-        except BaseException:
-            output.discard()
-            raise
         return replace(result, input_path=str(original))
 
 
@@ -103,7 +98,6 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
     min_scale: float = 1.0,
     progress_callback: ProgressCallback | None = None,
     _check_original: Callable[[], None],
-    _output: _ExclusiveOutput,
 ) -> ImageFitResult:
     """Fit an image-heavy PDF using a bounded stop-on-first-success policy.
 
@@ -203,43 +197,72 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
 
     total_probes = len(_quality_probes(min_quality)) + len(_scale_probes(min_scale))
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="pdf-size-fit-first-") as temp_dir_name:
-            temp_dir = Path(temp_dir_name)
+    with tempfile.TemporaryDirectory(prefix="pdf-size-fit-first-") as temp_dir_name:
+        temp_dir = Path(temp_dir_name)
 
-            def measure(scale_percent: int, quality: int) -> tuple[Path, int, int]:
-                scale = scale_percent / 100.0
-                candidate = temp_dir / f"candidate-s{scale_percent:03d}-q{quality}.pdf"
-                replaced = _build_candidate(
-                    input_path,
-                    candidate,
-                    quality=quality,
-                    scale=scale,
-                    removable_opaque_smask_refs=removable_opaque_smask_refs,
-                )
-                _verify_candidate(input_path, candidate)
-                size = candidate.stat().st_size
-                attempts.append(
-                    ImageFitAttempt(quality=quality, size_bytes=size, scale=scale)
-                )
-                report_progress(
-                    progress_callback,
-                    ProgressEvent(
-                        phase=ProgressPhase.IMAGE_OPTIMIZATION,
-                        completed=len(attempts),
-                        total=total_probes,
-                    ),
-                )
-                return candidate, size, replaced
+        def measure(scale_percent: int, quality: int) -> tuple[Path, int, int]:
+            scale = scale_percent / 100.0
+            candidate = temp_dir / f"candidate-s{scale_percent:03d}-q{quality}.pdf"
+            replaced = _build_candidate(
+                input_path,
+                candidate,
+                quality=quality,
+                scale=scale,
+                removable_opaque_smask_refs=removable_opaque_smask_refs,
+            )
+            _verify_candidate(input_path, candidate)
+            size = candidate.stat().st_size
+            attempts.append(
+                ImageFitAttempt(quality=quality, size_bytes=size, scale=scale)
+            )
+            report_progress(
+                progress_callback,
+                ProgressEvent(
+                    phase=ProgressPhase.IMAGE_OPTIMIZATION,
+                    completed=len(attempts),
+                    total=total_probes,
+                ),
+            )
+            return candidate, size, replaced
 
+        try:
+            for quality in _quality_probes(min_quality):
+                candidate, size, replaced = measure(100, quality)
+                if size <= target_bytes:
+                    selected_candidate = candidate
+                    selected_quality = quality
+                    selected_replaced = replaced
+                    selected_scale = 1.0
+                    break
+        except UnsupportedImageError as exc:
+            return ImageFitResult(
+                status=ImageFitStatus.UNSUPPORTED_IMAGE,
+                input_path=str(input_path),
+                output_path=None,
+                input_size_bytes=input_size,
+                output_size_bytes=None,
+                target_bytes=target_bytes,
+                selected_quality=None,
+                images_replaced=0,
+                attempts=tuple(attempts),
+                reasons=(
+                    str(exc),
+                    "input was left unchanged and no output was written",
+                ),
+            )
+
+        if selected_candidate is None and min_scale < 1.0:
             try:
-                for quality in _quality_probes(min_quality):
-                    candidate, size, replaced = measure(100, quality)
+                removable_opaque_smask_refs = _find_redundant_opaque_smask_images(
+                    input_path
+                )
+                for scale_percent in _scale_probes(min_scale):
+                    candidate, size, replaced = measure(scale_percent, min_quality)
                     if size <= target_bytes:
                         selected_candidate = candidate
-                        selected_quality = quality
+                        selected_quality = min_quality
                         selected_replaced = replaced
-                        selected_scale = 1.0
+                        selected_scale = scale_percent / 100.0
                         break
             except UnsupportedImageError as exc:
                 return ImageFitResult(
@@ -254,77 +277,39 @@ def _fit_image_heavy_pdf_first_fit_from_snapshot(
                     attempts=tuple(attempts),
                     reasons=(
                         str(exc),
+                        "full-resolution first-fit probes did not meet the target and the downsampling fallback is unsafe for this image structure",
                         "input was left unchanged and no output was written",
                     ),
                 )
 
-            if selected_candidate is None and min_scale < 1.0:
-                try:
-                    removable_opaque_smask_refs = _find_redundant_opaque_smask_images(
-                        input_path
-                    )
-                    for scale_percent in _scale_probes(min_scale):
-                        candidate, size, replaced = measure(scale_percent, min_quality)
-                        if size <= target_bytes:
-                            selected_candidate = candidate
-                            selected_quality = min_quality
-                            selected_replaced = replaced
-                            selected_scale = scale_percent / 100.0
-                            break
-                except UnsupportedImageError as exc:
-                    return ImageFitResult(
-                        status=ImageFitStatus.UNSUPPORTED_IMAGE,
-                        input_path=str(input_path),
-                        output_path=None,
-                        input_size_bytes=input_size,
-                        output_size_bytes=None,
-                        target_bytes=target_bytes,
-                        selected_quality=None,
-                        images_replaced=0,
-                        attempts=tuple(attempts),
-                        reasons=(
-                            str(exc),
-                            "full-resolution first-fit probes did not meet the target and the downsampling fallback is unsafe for this image structure",
-                            "input was left unchanged and no output was written",
-                        ),
-                    )
+        if (
+            selected_candidate is None
+            or selected_quality is None
+            or selected_scale is None
+        ):
+            return ImageFitResult(
+                status=ImageFitStatus.TARGET_NOT_MET,
+                input_path=str(input_path),
+                output_path=None,
+                input_size_bytes=input_size,
+                output_size_bytes=None,
+                target_bytes=target_bytes,
+                selected_quality=None,
+                images_replaced=0,
+                attempts=tuple(attempts),
+                reasons=(
+                    f"bounded first-fit probes did not meet the target at or above JPEG quality {min_quality} and image scale {min_scale:.0%}",
+                    "no output was written; another compression route or user-visible fallback is required",
+                ),
+            )
 
-            if (
-                selected_candidate is None
-                or selected_quality is None
-                or selected_scale is None
-            ):
-                return ImageFitResult(
-                    status=ImageFitStatus.TARGET_NOT_MET,
-                    input_path=str(input_path),
-                    output_path=None,
-                    input_size_bytes=input_size,
-                    output_size_bytes=None,
-                    target_bytes=target_bytes,
-                    selected_quality=None,
-                    images_replaced=0,
-                    attempts=tuple(attempts),
-                    reasons=(
-                        f"bounded first-fit probes did not meet the target at or above JPEG quality {min_quality} and image scale {min_scale:.0%}",
-                        "no output was written; another compression route or user-visible fallback is required",
-                    ),
-                )
-
-            _check_original()
-            _output.publish(selected_candidate)
-    except BaseException:
-        _output.discard()
-        raise
-
-    try:
-        _verify_candidate(input_path, output_path)
-        final_size = output_path.stat().st_size
-        _check_original()
-        if final_size > target_bytes:
-            raise RuntimeError("selected output unexpectedly exceeds target after final copy")
-    except BaseException:
-        _output.discard()
-        raise
+        final_size = _publish_verified_output(
+            input_path,
+            selected_candidate,
+            output_path,
+            target_bytes=target_bytes,
+            check_original=_check_original,
+        )
 
     if selected_scale < 1.0:
         fit_reason = (

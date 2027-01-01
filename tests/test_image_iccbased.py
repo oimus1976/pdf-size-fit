@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 
 import pytest
@@ -12,11 +14,15 @@ from PIL import Image, ImageCms, ImageChops, ImageStat
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
     DictionaryObject,
     DecodedStreamObject,
+    FloatObject,
     IndirectObject,
     NameObject,
+    NullObject,
     NumberObject,
+    TextStringObject,
 )
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
@@ -26,6 +32,7 @@ from pdf_size_fit.image_fit import (
     ImageFitStatus,
     UnsupportedImageError,
     _build_candidate,
+    _rename_without_replacing,
     fit_image_heavy_pdf,
 )
 from pdf_size_fit.image_first_fit import fit_image_heavy_pdf_first_fit
@@ -352,6 +359,60 @@ def test_icc_dct_explicit_color_transform_zero_refuses_wrong_colors(
     assert _sha256(source) == before
 
 
+@pytest.mark.parametrize("colorspace", ["ICCBased", "DeviceRGB"])
+@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize(
+    "value",
+    [
+        NullObject(),
+        FloatObject("0.5"),
+        NumberObject(2),
+        NumberObject(-1),
+        BooleanObject(True),
+        NameObject("/Foo"),
+        TextStringObject("1"),
+    ],
+    ids=["null", "half", "two", "negative", "true", "name", "string"],
+)
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_dct_color_transform_other_than_one_is_refused(
+    tmp_path: Path, first_fit: bool, value, indirect: bool, colorspace: str
+) -> None:
+    base = tmp_path / "base.pdf"
+    rgb = tmp_path / "rgb.pdf"
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "must-not-exist.pdf"
+    _gradient_shared_pdf(base)
+    if colorspace == "ICCBased":
+        _make_icc_pdf(base, rgb)
+    else:
+        rgb = base
+    writer = PdfWriter(clone_from=str(rgb))
+    img = writer.pages[0].images[0]
+    assert img.indirect_reference is not None
+    obj = img.indirect_reference.get_object()
+    jpeg = BytesIO()
+    img.image.save(jpeg, "JPEG", quality=100, subsampling=0)
+    obj[NameObject("/Filter")] = NameObject("/DCTDecode")
+    obj[NameObject("/DecodeParms")] = DictionaryObject(
+        {NameObject("/ColorTransform"): writer._add_object(value) if indirect else value}
+    )
+    obj._data = jpeg.getvalue()
+    with source.open("wb") as stream:
+        writer.write(stream)
+    before = _sha256(source)
+    fn = fit_image_heavy_pdf_first_fit if first_fit else fit_image_heavy_pdf
+    result = fn(
+        source, output, target_bytes=source.stat().st_size * 3 // 4, min_quality=70
+    )
+    assert result.status is ImageFitStatus.UNSUPPORTED_IMAGE, result.reasons
+    assert any(
+        f"{colorspace} DCT /ColorTransform" in reason for reason in result.reasons
+    )
+    assert not output.exists()
+    assert _sha256(source) == before
+
+
 def _render_mean_error(left: Path, right: Path) -> float:
     """Mean absolute RGB difference of the first page as rendered by PDFium."""
     rendered = []
@@ -466,78 +527,120 @@ def test_image_fits_refuse_modified_original_during_search(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("interrupted_check", [1, 2])
-@pytest.mark.parametrize("first_fit", [True, False])
-def test_image_fits_remove_output_when_interrupted_after_publication(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    first_fit: bool,
-    interrupted_check: int,
-) -> None:
-    """Ctrl+C during either post-publication source check leaves no output."""
+_RENAME = "pdf_size_fit.image_fit._rename_without_replacing"
+
+
+def _publication_case(tmp_path: Path, first_fit: bool):
+    """Return (folder holding only the source, source, output, bound fit call)."""
     base = tmp_path / "base.pdf"
-    source = tmp_path / "icc.pdf"
-    output = tmp_path / "interrupted.pdf"
+    folder = tmp_path / "work"
+    folder.mkdir()
+    source = folder / "icc.pdf"
+    output = folder / "output.pdf"
     generate_image_heavy(base, pages=1, image_size=300)
     _make_icc_pdf(base, source)
-    before = _sha256(source)
-    real_check = FrozenSource.require_current
-    checks_after_publication = 0
-
-    def interrupt(self: FrozenSource) -> None:
-        nonlocal checks_after_publication
-        if output.exists():
-            checks_after_publication += 1
-            if checks_after_publication == interrupted_check:
-                raise KeyboardInterrupt
-        real_check(self)
-
-    monkeypatch.setattr(FrozenSource, "require_current", interrupt)
     fn = fit_image_heavy_pdf_first_fit if first_fit else fit_image_heavy_pdf
-    with pytest.raises(KeyboardInterrupt):
-        fn(source, output, target_bytes=120_000, min_quality=70)
-    assert checks_after_publication == interrupted_check
-    assert not output.exists()
-    assert _sha256(source) == before
+    return folder, source, output, lambda: fn(
+        source, output, target_bytes=120_000, min_quality=70
+    )
 
 
-@pytest.mark.parametrize("error", [KeyboardInterrupt, SourceChangedError])
-@pytest.mark.parametrize("failed_check", [1, 2])
 @pytest.mark.parametrize("first_fit", [True, False])
-def test_image_fits_keep_file_that_replaced_published_output(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    first_fit: bool,
-    failed_check: int,
-    error: type[BaseException],
+def test_image_fits_never_replace_file_created_just_before_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_fit: bool
 ) -> None:
-    """Cleanup removes only our own file, not another writer's replacement."""
-    base = tmp_path / "base.pdf"
-    source = tmp_path / "icc.pdf"
-    output = tmp_path / "output.pdf"
-    other = tmp_path / "other.pdf"
+    folder, source, output, fit = _publication_case(tmp_path, first_fit)
     sentinel = b"must remain untouched"
-    generate_image_heavy(base, pages=1, image_size=300)
-    _make_icc_pdf(base, source)
-    other.write_bytes(sentinel)
-    real_check = FrozenSource.require_current
-    checks_after_publication = 0
 
-    def replace_then_fail(self: FrozenSource) -> None:
-        nonlocal checks_after_publication
-        if output.exists():
-            checks_after_publication += 1
-            if checks_after_publication == failed_check:
-                other.replace(output)
-                raise error
+    def race(temporary: Path, destination: Path) -> None:
+        # Everything is verified and complete before the output gets its name.
+        assert len(PdfReader(str(temporary)).pages) == 1
+        assert temporary.parent == destination.parent
+        assert not destination.exists()
+        destination.write_bytes(sentinel)
+        _rename_without_replacing(temporary, destination)
+
+    monkeypatch.setattr(_RENAME, race)
+    with pytest.raises(FileExistsError):
+        fit()
+    assert output.read_bytes() == sentinel
+    assert set(folder.iterdir()) == {source, output}
+
+
+@pytest.mark.parametrize("failure", ["interrupt-check", "interrupt-naming", "source-change"])
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_image_fits_leave_nothing_when_stopped_before_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_fit: bool, failure: str
+) -> None:
+    folder, source, output, fit = _publication_case(tmp_path, first_fit)
+    real_check = FrozenSource.require_current
+    triggered = False
+
+    def check(self: FrozenSource) -> None:
+        nonlocal triggered
+        if failure != "interrupt-naming" and len(list(folder.iterdir())) > 1:
+            triggered = True
+            assert not output.exists()
+            if failure == "interrupt-check":
+                raise KeyboardInterrupt
+            source.write_bytes(source.read_bytes() + b"\n% changed")
         real_check(self)
 
-    monkeypatch.setattr(FrozenSource, "require_current", replace_then_fail)
-    fn = fit_image_heavy_pdf_first_fit if first_fit else fit_image_heavy_pdf
-    with pytest.raises(error):
-        fn(source, output, target_bytes=120_000, min_quality=70)
-    assert checks_after_publication == failed_check
-    assert output.read_bytes() == sentinel
+    def interrupt(temporary: Path, destination: Path) -> None:
+        nonlocal triggered
+        triggered = True
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FrozenSource, "require_current", check)
+    if failure == "interrupt-naming":
+        monkeypatch.setattr(_RENAME, interrupt)
+    expected = SourceChangedError if failure == "source-change" else KeyboardInterrupt
+    with pytest.raises(expected):
+        fit()
+    assert triggered
+    assert set(folder.iterdir()) == {source}
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_image_fits_never_delete_output_path_after_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_fit: bool, replaced: bool
+) -> None:
+    folder, source, output, fit = _publication_case(tmp_path, first_fit)
+    sentinel = b"another writer's file"
+
+    def name_then_interrupt(temporary: Path, destination: Path) -> None:
+        _rename_without_replacing(temporary, destination)
+        if replaced:
+            other = tmp_path / "other.pdf"
+            other.write_bytes(sentinel)
+            other.replace(destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_RENAME, name_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        fit()
+    if replaced:
+        assert output.read_bytes() == sentinel
+    else:
+        assert output.stat().st_size <= 120_000
+        assert len(PdfReader(str(output)).pages) == 1
+    assert set(folder.iterdir()) == {source, output}
+
+
+@pytest.mark.parametrize("first_fit", [True, False])
+def test_image_fits_refuse_destination_without_safe_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_fit: bool
+) -> None:
+    folder, source, _, fit = _publication_case(tmp_path, first_fit)
+
+    def unsupported(*args, **kwargs) -> None:
+        raise OSError(errno.ENOTSUP, "not supported by this file system")
+
+    monkeypatch.setattr(os, "rename" if os.name == "nt" else "link", unsupported)
+    with pytest.raises(OSError, match="without risking an overwrite"):
+        fit()
+    assert set(folder.iterdir()) == {source}
 
 
 def test_iccbased_mask_reference_remains_indirect(tmp_path: Path) -> None:
